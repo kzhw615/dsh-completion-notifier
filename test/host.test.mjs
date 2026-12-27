@@ -1,65 +1,93 @@
 /**
  * Completion notifier — Host-half test.
  *
- * Loads the real Host module with a fake Cordis context: it dispatches
- * committed `assistant/message` events (the same `{ type, seq, time, data }`
- * envelope the Session log uses) into the reply cache and then calls the
- * private browser route the way the page does, checking the text, the auth
- * rejection, and the method guard.
+ * Loads the real Host module with a fake Cordis context and a fake Connection
+ * service: it asserts the exact POST route registered on Connection's shared
+ * `/api` channel, dispatches committed `assistant/message` events (the same
+ * `{ type, seq, time, data }` envelope the Session log uses) into the reply
+ * cache, and calls the route's Fetch handler with standard Request/Response
+ * objects.
  */
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
 
-/**
- * Build a fake Host context and the captured route.
- * @returns the captured handlers and admission rejection control.
- */
-function mount() {
-  const handlers = {}
-  const state = { route: undefined, reject: false }
+const SESSION = 'session-1'
 
-  const webServer = {
-    register(route) {
-      state.route = route
-      return () => {}
-    },
+/**
+ * Build a fake Host context and the captured Connection route.
+ * @param options - simulate a missing Connection or a failed registration.
+ * @returns the captured handlers, route state, logs, and effect disposers.
+ */
+function mount(options = {}) {
+  const { connectionMissing = false, registerError = undefined } = options
+
+  const handlers = {}
+  const disposers = []
+  const logs = { warn: [], error: [] }
+  const state = {
+    injectDependencies: undefined,
+    route: undefined,
+    registerCalls: 0,
+    routeDisposed: 0,
   }
+
   const connection = {
-    admit() {
-      return state.reject ? { rejection: 401 } : {}
+    fetch: {
+      register(route) {
+        state.registerCalls += 1
+        if (registerError !== undefined) throw registerError
+        state.route = route
+        return async () => {
+          state.routeDisposed += 1
+        }
+      },
     },
   }
 
   const ctx = {
-    effect: factory => factory(),
-    on: (name, handler) => {
-      handlers[name] = handler
-      return () => {}
+    effect(factory) {
+      const dispose = factory()
+      disposers.push(dispose)
+      return dispose
     },
-    inject: (dependencies, callback) => callback({
-      get: name => (name === 'webServer' ? webServer : connection),
-      effect: factory => factory(),
-    }),
-    logger: { warn() {}, error() {} },
+    on(name, handler) {
+      handlers[name] = handler
+      return () => {
+        if (handlers[name] === handler) delete handlers[name]
+      }
+    },
+    inject(dependencies, callback) {
+      state.injectDependencies = dependencies
+      callback({
+        get: name => (name === 'connection' && !connectionMissing ? connection : undefined),
+        effect(factory) {
+          const dispose = factory()
+          disposers.push(dispose)
+          return dispose
+        },
+      })
+    },
+    logger: {
+      warn(...args) {
+        logs.warn.push(args)
+      },
+      error(...args) {
+        logs.error.push(args)
+      },
+    },
   }
 
   apply(ctx)
-  return { handlers, state }
-}
-
-/** Minimal Node-style response recorder. */
-function response() {
-  const out = { code: 0, headers: {}, body: '' }
   return {
-    out,
-    writeHead(code, headers) {
-      out.code = code
-      out.headers = headers ?? {}
-    },
-    end(body) {
-      out.body = body ?? ''
+    handlers,
+    state,
+    logs,
+    async dispose() {
+      for (const dispose of disposers) {
+        if (typeof dispose === 'function') await dispose()
+      }
     },
   }
 }
@@ -70,20 +98,53 @@ function assistantEvent(blocks, seq) {
     type: 'assistant/message',
     seq,
     time: 0,
-    data: { turn: 1, step: 1, message: { content: blocks }, stream: [] },
+    data: {
+      turn: 1,
+      step: 1,
+      message: { role: 'assistant', content: blocks },
+      stream: [],
+    },
   }
 }
 
-/** Read the reply route for a Session. */
-function readReply(state, sessionId = SESSION) {
-  const res = response()
-  state.route.handler({ method: 'GET', url: `/completion-notifier/reply?session=${sessionId}` }, res)
-  return { code: res.out.code, body: res.out.body, value: () => JSON.parse(res.out.body).value }
+/** Drive the registered exact route the way Connection's shared handler does. */
+async function callRoute(state, body = JSON.stringify({ sessionId: SESSION })) {
+  assert.ok(state.route, 'the reply route is registered')
+  const request = new Request(`http://127.0.0.1${state.route.path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body,
+  })
+  const response = await state.route.fetch(request)
+  return { response, payload: await response.json() }
 }
 
-const SESSION = 'session-1'
+/** Read the cached reply text for a Session. */
+async function readReply(state, sessionId = SESSION) {
+  const { response, payload } = await callRoute(state, JSON.stringify({ sessionId }))
+  assert.equal(response.status, 200)
+  return payload.value.text
+}
 
-test('caches the latest assistant text and answers the private route', () => {
+test('registers one exact buffered POST route on Connection and disposes it', async () => {
+  const { state, dispose } = mount()
+
+  assert.deepEqual(state.injectDependencies, ['connection'])
+  assert.equal(state.registerCalls, 1)
+  assert.ok(state.route)
+  assert.equal(state.route.path, '/api/completion-notifier')
+  assert.deepEqual(state.route.methods, ['POST'])
+  assert.equal(state.route.requestBody, 'buffered')
+  assert.equal(typeof state.route.fetch, 'function')
+  assert.deepEqual(Object.keys(state.route).sort(), ['fetch', 'methods', 'path', 'requestBody'])
+
+  assert.equal(state.routeDisposed, 0)
+  await dispose()
+  assert.equal(state.routeDisposed, 1)
+  assert.equal(state.registerCalls, 1)
+})
+
+test('caches the latest assistant text and returns it without caching the response', async () => {
   const { handlers, state } = mount()
 
   handlers['session/event']({ id: SESSION }, assistantEvent([
@@ -92,48 +153,88 @@ test('caches the latest assistant text and answers the private route', () => {
     { type: 'text', text: '测试全绿。' },
   ], 1))
 
-  const reply = readReply(state)
-  assert.equal(reply.code, 200)
-  assert.deepEqual(JSON.parse(reply.body), { ok: true, value: { text: '重构完成。\n测试全绿。' } })
+  const { response, payload } = await callRoute(state)
+  assert.equal(response.status, 200)
+  assert.match(response.headers.get('content-type') ?? '', /^application\/json\b/)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(payload, { ok: true, value: { text: '重构完成。\n测试全绿。' } })
 })
 
-test('keeps the previous text when a step carries only tool calls', () => {
+test('keeps the previous text when a step carries only tool calls or reasoning', async () => {
   const { handlers, state } = mount()
 
   handlers['session/event']({ id: SESSION }, assistantEvent([{ type: 'text', text: '先回答你。' }], 1))
   handlers['session/event']({ id: SESSION }, assistantEvent([{ type: 'tool-call', name: 'bash' }], 2))
+  handlers['session/event']({ id: SESSION }, assistantEvent([{ type: 'reasoning', text: '内部思考。' }], 3))
 
-  assert.equal(readReply(state).value().text, '先回答你。')
+  assert.equal(await readReply(state), '先回答你。')
 })
 
-test('rejects a request the browser credential does not admit', () => {
-  const { state } = mount()
-  state.reject = true
-
-  const res = response()
-  state.route.handler({ method: 'GET', url: `/completion-notifier/reply?session=${SESSION}` }, res)
-
-  assert.equal(res.out.code, 401)
-  assert.equal(res.out.body, 'unauthorized')
-})
-
-test('rejects another method and an unknown endpoint', () => {
+test('returns an empty string when the Session has no cached reply', async () => {
   const { state } = mount()
 
-  const post = response()
-  state.route.handler({ method: 'POST', url: `/completion-notifier/reply?session=${SESSION}` }, post)
-  assert.equal(post.out.code, 405)
-
-  const missing = response()
-  state.route.handler({ method: 'GET', url: '/completion-notifier/nope' }, missing)
-  assert.equal(missing.out.code, 404)
+  const { response, payload } = await callRoute(state, JSON.stringify({ sessionId: 'missing-session' }))
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(payload, { ok: true, value: { text: '' } })
 })
 
-test('forgets a Session when it is disposed', () => {
+test('rejects invalid JSON with a 400 JSON envelope', async () => {
+  const { state } = mount()
+
+  for (const body of ['', '{', '{bad}', 'undefined']) {
+    const { response, payload } = await callRoute(state, body)
+    assert.equal(response.status, 400)
+    assert.match(response.headers.get('content-type') ?? '', /^application\/json\b/)
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    assert.equal(payload.ok, false)
+    assert.equal(payload.error?.code, 'bad-request')
+    assert.equal(typeof payload.error?.message, 'string')
+    assert.notEqual(payload.error?.message, '')
+    assert.equal('value' in payload, false)
+  }
+})
+
+test('rejects a missing or non-string sessionId with a 400 JSON envelope', async () => {
+  const { state } = mount()
+
+  for (const body of ['{}', 'null', '[]', '42', '{"sessionId":""}', '{"sessionId":42}', '{"sessionId":null}']) {
+    const { response, payload } = await callRoute(state, body)
+    assert.equal(response.status, 400)
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    assert.equal(payload.ok, false)
+    assert.equal(payload.error?.code, 'bad-request')
+    assert.equal(typeof payload.error?.message, 'string')
+    assert.equal('value' in payload, false)
+  }
+})
+
+test('forgets one Session when it is disposed and keeps the others', async () => {
   const { handlers, state } = mount()
 
   handlers['session/event']({ id: SESSION }, assistantEvent([{ type: 'text', text: '临时内容。' }], 1))
+  handlers['session/event']({ id: 'session-2' }, assistantEvent([{ type: 'text', text: '保留内容。' }], 1))
   handlers['session/disposed']({ id: SESSION })
 
-  assert.equal(readReply(state).value().text, '')
+  assert.equal(await readReply(state), '')
+  assert.equal(await readReply(state, 'session-2'), '保留内容。')
+})
+
+test('warns without registering when Connection is unavailable', () => {
+  const { state, logs } = mount({ connectionMissing: true })
+
+  assert.equal(state.registerCalls, 0)
+  assert.equal(state.route, undefined)
+  assert.equal(logs.error.length, 0)
+  assert.equal(logs.warn.length, 1)
+  assert.match(String(logs.warn[0][0]), /web transport is unavailable/)
+})
+
+test('logs a registration failure without throwing', () => {
+  const { state, logs } = mount({ registerError: new Error('route already registered') })
+
+  assert.equal(state.registerCalls, 1)
+  assert.equal(state.route, undefined)
+  assert.equal(logs.error.length, 1)
+  assert.match(String(logs.error[0][0]), /could not register the reply route/)
 })

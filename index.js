@@ -8,15 +8,17 @@
  * every committed `assistant/message` and keeps the latest non-empty text per
  * Session, then answers the page's private query route.
  *
- * The route is admitted by the same browser credential as the page: it exposes
- * nothing but the text the user is already allowed to read in that Session.
+ * The reply is served on one exact route of Connection's shared `/api` channel.
+ * Connection authenticates that channel and admits only the owner Peer, so the
+ * plugin handles no credentials itself and the route exposes nothing beyond
+ * the text the user is already allowed to read in that Session.
  */
 
 /** Cordis plugin name. */
 export const name = 'completion-notifier'
 
-/** Absolute prefix of the package's private browser route. */
-const CHANNEL = '/completion-notifier'
+/** The package's browser route: one exact POST route on the shared `/api` channel. */
+const API_ROUTE = '/api/completion-notifier'
 
 /** Longest reply text cached and returned; the banner only shows a line or two. */
 const MAX_TEXT_CHARS = 4000
@@ -39,6 +41,21 @@ function textOf(message) {
   return parts.join('\n')
 }
 
+/** Whether a decoded value is a non-array object. */
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** One JSON response that no cache may reuse. */
+function jsonResponse(value, status = 200) {
+  return Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
+}
+
+/** One malformed browser request, in the shared envelope shape. */
+function badRequest(message) {
+  return jsonResponse({ ok: false, error: { code: 'bad-request', message } }, 400)
+}
+
 /**
  * Cache the assistant's latest reply and serve it to the page.
  * @param ctx - registrant context.
@@ -59,42 +76,41 @@ export function apply(ctx) {
     replies.delete(session.id)
   }), 'completion-notifier: reply cache cleanup')
 
-  ctx.inject(['webServer', 'connection'], (webCtx) => {
-    const webServer = webCtx.get('webServer')
-    const connection = webCtx.get('connection')
-    if (webServer === undefined || connection === undefined) {
+  ctx.inject(['connection'], (connCtx) => {
+    const connection = connCtx.get('connection')
+    if (connection === undefined) {
       ctx.logger?.warn?.('completion-notifier: the web transport is unavailable, so notifications cannot read the reply text')
       return
     }
 
-    /** Answer one browser request on the package's private channel. */
-    function respond(req, res) {
-      const admission = connection.admit(req)
-      if (admission.rejection !== undefined) {
-        res.writeHead(admission.rejection)
-        res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
-        return
+    /**
+     * Answer one already-admitted browser request whose JSON body names the Session.
+     * @param request - Fetch request admitted by Connection as the owner Peer.
+     * @returns the reply envelope, a 400 envelope for malformed input, or empty text.
+     */
+    async function respond(request) {
+      let payload
+      try {
+        payload = await request.json()
+      } catch {
+        return badRequest('body must be JSON')
       }
-      if (req.method !== 'GET') {
-        res.writeHead(405, { allow: 'GET', 'content-type': 'text/plain; charset=utf-8' })
-        res.end('method not allowed')
-        return
+      const sessionId = isRecord(payload) ? payload.sessionId : undefined
+      if (typeof sessionId !== 'string' || sessionId === '') {
+        return badRequest('sessionId is required')
       }
-      const url = new URL(req.url ?? CHANNEL, 'http://completion-notifier.invalid')
-      if (url.pathname !== `${CHANNEL}/reply`) {
-        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-        res.end('not found')
-        return
-      }
-      const text = replies.get(url.searchParams.get('session') ?? '') ?? ''
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-      res.end(JSON.stringify({ ok: true, value: { text } }))
+      return jsonResponse({ ok: true, value: { text: replies.get(sessionId) ?? '' } })
     }
 
     try {
-      webCtx.effect(
-        () => webServer.register({ kind: 'prefix', path: CHANNEL, handler: respond }),
-        `completion-notifier: ${CHANNEL} route`,
+      connCtx.effect(
+        () => connection.fetch.register({
+          path: API_ROUTE,
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: respond,
+        }),
+        `completion-notifier: ${API_ROUTE} route`,
       )
     } catch (error) {
       ctx.logger?.error?.('completion-notifier: could not register the reply route', error)

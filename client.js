@@ -21,6 +21,11 @@ window.__ModuleLoader__.load({
     const APP_TITLE = 'DeepSeek Harness'
     /** Longest reply line the banner carries before an ellipsis. */
     const REPLY_MAX_CHARS = 160
+    /**
+     * The Host route, document-relative like the framework's own `api/...`
+     * routes: the Web page and the Desktop shell resolve it the same way.
+     */
+    const CHANNEL = 'api/completion-notifier'
 
     const EN = {
       'body.completed': 'Turn complete. Click to open this conversation.',
@@ -33,7 +38,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['sessions', 'uiSession', 'uiWorkspace', 'locale'],
+      inject: ['sessions', 'uiSession', 'uiSession:sessionStatus', 'uiWorkspace', 'locale'],
       apply(ctx) {
         /** Translate one key in the language the page currently uses. */
         const say = key => ctx.locale.bind(NS)(key)
@@ -67,8 +72,10 @@ window.__ModuleLoader__.load({
          */
         const readReply = async (sessionId) => {
           try {
-            const response = await fetch(`completion-notifier/reply?session=${encodeURIComponent(sessionId)}`, {
-              headers: { accept: 'application/json' },
+            const response = await fetch(CHANNEL, {
+              method: 'POST',
+              headers: { accept: 'application/json', 'content-type': 'application/json' },
+              body: JSON.stringify({ sessionId }),
               cache: 'no-store',
             })
             if (!response.ok) return ''

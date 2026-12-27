@@ -38,7 +38,7 @@
     "test"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.2"
+    "dsh": "^0.4.0-rc.1"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
@@ -55,6 +55,7 @@
         "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-session-status",
         "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
